@@ -186,6 +186,24 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if urlparse(self.path).path == "/health":
             return self._send(200, {"ok": True, "engine": ("paddleocr-hebrew + " if ENGINE == "paddle" else "") + tess_version()})
+        if urlparse(self.path).path == "/selftest":
+            import time as t
+            out = {}
+            t0 = t.time()
+            im = Image.new("L", (600, 120), 255)
+            from PIL import ImageDraw
+            ImageDraw.Draw(im).text((10, 40), "TEST 123 hello", fill=0)
+            tmp = tempfile.mkdtemp(); p = os.path.join(tmp, "t.png"); im.save(p)
+            out["prep_s"] = round(t.time() - t0, 2)
+            for lang in ("eng", LANG):
+                t1 = t.time()
+                try:
+                    subprocess.run(["tesseract", p, p + lang, "-l", lang, "--psm", "6"], capture_output=True, timeout=40)
+                    out[lang + "_s"] = round(t.time() - t1, 2)
+                except Exception as e:
+                    out[lang + "_s"] = "fail " + repr(e)[:80]
+            out["cpus"] = os.cpu_count(); out["lang"] = LANG
+            return self._send(200, out)
         self._send(404, {"error": "not_found"})
 
     def do_POST(self):
