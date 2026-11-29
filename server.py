@@ -16,7 +16,7 @@ TOKEN = os.environ.get("OCR_SERVICE_TOKEN", "")
 MAX_BYTES = int(os.environ.get("OCR_MAX_BYTES", str(15 * 1024 * 1024)))
 MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "8"))
 LANG = os.environ.get("OCR_LANG", "heb+eng")
-TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "2200"))  # about 200 dpi on A4; lower is faster on small CPUs
+TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "1600"))  # about 200 dpi on A4; lower is faster on small CPUs
 Image.MAX_IMAGE_PIXELS = 120_000_000
 _lock = __import__("threading").Semaphore(int(os.environ.get("OCR_CONCURRENCY", "1")))
 
@@ -83,7 +83,46 @@ def run_tess(path: str, psm: int):
     return text.strip(), (sum(confs) / len(confs) if confs else 0.0)
 
 
+ENGINE = os.environ.get("OCR_ENGINE", "tesseract")  # paddle = paddleocr-hebrew (ONNX, Apache-2.0); tesseract = fallback
+MODELS = os.environ.get("OCR_MODELS_DIR", "/opt/rivok")
+_PADDLE = None
+
+
+def paddle_engine():
+    global _PADDLE
+    if _PADDLE is None:
+        from paddleocr_hebrew import HebrewOCR
+        _PADDLE = HebrewOCR.word(MODELS)
+    return _PADDLE
+
+
+def ocr_paddle(img: Image.Image, tmp: str, idx: int):
+    """Rotate upright (Tesseract OSD), deskew, then read with paddleocr-hebrew. No per-word confidence is exposed, so a fixed middling value is returned and the product always asks for a check."""
+    img = prep(img)
+    path = os.path.join(tmp, f"p{idx}.png"); img.save(path)
+    try:
+        deg = orient(path)
+    except Exception:
+        deg = 0
+    if deg:
+        img = img.rotate(-deg, expand=True, fillcolor=255)
+    img = deskew(img).convert("RGB")
+    path2 = os.path.join(tmp, f"p{idx}b.png"); img.save(path2)
+    r = paddle_engine().read(path2)
+    lines = [l["text"] for l in r.get("lines", []) if l.get("text")]
+    return "\n".join(lines).strip(), (70.0 if lines else 0.0)
+
+
 def ocr_image(img: Image.Image, tmp: str, idx: int):
+    if ENGINE == "paddle":
+        try:
+            return ocr_paddle(img, tmp, idx)
+        except Exception as e:  # fall back to Tesseract so a model problem never loses the file
+            print("paddle failed, using tesseract:", repr(e)[:200], file=sys.stderr)
+    return ocr_image_tess(img, tmp, idx)
+
+
+def ocr_image_tess(img: Image.Image, tmp: str, idx: int):
     """One pass first (fast). Only when confidence is low: fix orientation, deskew and try a second layout mode."""
     img = prep(img)
     path = os.path.join(tmp, f"p{idx}.png"); img.save(path)
@@ -121,7 +160,7 @@ def do_ocr(data: bytes):
             texts.append(t); confs.append(round(c, 1))
         total = sum(len(t) for t in texts)
         conf = round(sum(c * max(1, len(t)) for c, t in zip(confs, texts)) / max(1, total), 1) if texts else 0.0
-        return {"text": "\n\f".join(texts), "confidence": conf, "pages": len(texts), "page_confidence": confs, "engine": tess_version()}
+        return {"text": "\n\f".join(texts), "confidence": conf, "pages": len(texts), "page_confidence": confs, "engine": ("paddleocr-hebrew + " if ENGINE == "paddle" else "") + tess_version()}
 
 
 class H(BaseHTTPRequestHandler):
@@ -131,7 +170,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if urlparse(self.path).path == "/health":
-            return self._send(200, {"ok": True, "engine": tess_version()})
+            return self._send(200, {"ok": True, "engine": ("paddleocr-hebrew + " if ENGINE == "paddle" else "") + tess_version()})
         self._send(404, {"error": "not_found"})
 
     def do_POST(self):
