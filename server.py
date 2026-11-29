@@ -20,6 +20,12 @@ _TD = os.environ.get("TESSDATA_PREFIX", "/opt/tessdata")
 LANG = os.environ.get("OCR_LANG") or ("heb_rivok+eng" if os.path.exists(os.path.join(_TD, "heb_rivok.traineddata")) else "heb+eng")
 TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "1600"))  # about 200 dpi on A4; lower is faster on small CPUs
 Image.MAX_IMAGE_PIXELS = 120_000_000
+import time as _time
+BUDGET = float(os.environ.get("OCR_BUDGET_S", "70"))   # hard per-request budget once reading starts
+QUEUE_WAIT = float(os.environ.get("OCR_QUEUE_WAIT_S", "25"))  # a request that waits longer is refused (503) instead of piling up
+_deadline = [0.0]
+def _left() -> float:
+    return _deadline[0] - _time.time()
 _lock = __import__("threading").Semaphore(int(os.environ.get("OCR_CONCURRENCY", "1")))
 
 
@@ -74,7 +80,10 @@ def prep(img: Image.Image) -> Image.Image:
 def run_tess(path: str, psm: int):
     """Returns (text in logical reading order, mean word confidence) for one image file."""
     base = path + f".psm{psm}"
-    subprocess.run(["tesseract", path, base, "-l", LANG, "--psm", str(psm), "-c", "tessedit_create_tsv=1", "-c", "tessedit_create_txt=1"], capture_output=True, text=True, timeout=240)
+    try:
+        subprocess.run(["tesseract", path, base, "-l", LANG, "--psm", str(psm), "-c", "tessedit_create_tsv=1", "-c", "tessedit_create_txt=1"], capture_output=True, text=True, timeout=max(8.0, _left()))
+    except subprocess.TimeoutExpired:
+        return "", 0.0
     tsv = open(base + ".tsv", encoding="utf-8").read() if os.path.exists(base + ".tsv") else ""
     text = open(base + ".txt", encoding="utf-8").read() if os.path.exists(base + ".txt") else ""
     confs = []
@@ -129,7 +138,7 @@ def ocr_image_tess(img: Image.Image, tmp: str, idx: int):
     img = prep(img)
     path = os.path.join(tmp, f"p{idx}.png"); img.save(path)
     best = run_tess(path, 6)
-    if best[1] >= 85:
+    if best[1] >= 85 or _left() < 30:
         return best
     try:
         deg = orient(path)
@@ -140,6 +149,8 @@ def ocr_image_tess(img: Image.Image, tmp: str, idx: int):
     img = deskew(img)
     path2 = os.path.join(tmp, f"p{idx}b.png"); img.save(path2)
     for psm in (6, 4):
+        if _left() < 15:
+            break
         r = run_tess(path2, psm)
         if r[1] > best[1]:
             best = r
@@ -158,6 +169,8 @@ def do_ocr(data: bytes):
         imgs = list(pdf_pages(data, tmp)) if data[:5] == b"%PDF-" else [Image.open(io.BytesIO(data))]
         texts, confs = [], []
         for i, im in enumerate(imgs[:MAX_PAGES]):
+            if i and _left() < 10:
+                break
             t, c = ocr_image(im, tmp, i)
             texts.append(t); confs.append(round(c, 1))
         total = sum(len(t) for t in texts)
@@ -186,8 +199,14 @@ class H(BaseHTTPRequestHandler):
             return self._send(413, {"error": "bad_size"})
         data = self.rfile.read(n)
         try:
-            with _lock:
-                self._send(200, do_ocr(data))
+            if not _lock.acquire(timeout=QUEUE_WAIT):
+                return self._send(503, {"error": "busy"})
+            try:
+                _deadline[0] = _time.time() + BUDGET
+                out = do_ocr(data)
+            finally:
+                _lock.release()
+            self._send(200, out)
         except Exception as e:  # corrupt or unreadable input
             self._send(422, {"error": "unreadable", "detail": str(e)[:200]})
 
