@@ -16,7 +16,7 @@ TOKEN = os.environ.get("OCR_SERVICE_TOKEN", "")
 MAX_BYTES = int(os.environ.get("OCR_MAX_BYTES", str(15 * 1024 * 1024)))
 MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "8"))
 LANG = os.environ.get("OCR_LANG", "heb+eng")
-TARGET_LONG_SIDE = 3000  # roughly 300 dpi on A4
+TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "2200"))  # about 200 dpi on A4; lower is faster on small CPUs
 Image.MAX_IMAGE_PIXELS = 120_000_000
 _lock = __import__("threading").Semaphore(int(os.environ.get("OCR_CONCURRENCY", "1")))
 
@@ -107,7 +107,7 @@ def ocr_image(img: Image.Image, tmp: str, idx: int):
 
 def pdf_pages(data: bytes, tmp: str):
     src = os.path.join(tmp, "in.pdf"); open(src, "wb").write(data)
-    subprocess.run(["pdftoppm", "-r", "250", "-l", str(MAX_PAGES), "-png", src, os.path.join(tmp, "pg")], check=True, timeout=120)
+    subprocess.run(["pdftoppm", "-r", os.environ.get("OCR_PDF_DPI", "200"), "-l", str(MAX_PAGES), "-png", src, os.path.join(tmp, "pg")], check=True, timeout=120)
     for f in sorted(glob.glob(os.path.join(tmp, "pg*.png"))):
         yield Image.open(f)
 
