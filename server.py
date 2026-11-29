@@ -21,7 +21,7 @@ LANG = os.environ.get("OCR_LANG") or ("heb_rivok+eng" if os.path.exists(os.path.
 TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "1300"))  # about 200 dpi on A4; lower is faster on small CPUs
 Image.MAX_IMAGE_PIXELS = 120_000_000
 import time as _time
-BUDGET = float(os.environ.get("OCR_BUDGET_S", "60"))   # hard per-request budget once reading starts
+BUDGET = float(os.environ.get("OCR_BUDGET_S", "80"))   # hard per-request budget once reading starts
 QUEUE_WAIT = float(os.environ.get("OCR_QUEUE_WAIT_S", "25"))  # a request that waits longer is refused (503) instead of piling up
 _deadline = [0.0]
 def _left() -> float:
@@ -57,7 +57,7 @@ def deskew(img: Image.Image) -> Image.Image:
 
 def orient(path: str) -> int:
     """Tesseract OSD: returns degrees to rotate clockwise (0 if unsure)."""
-    p = subprocess.run(["tesseract", path, "-", "--psm", "0", "-l", "osd"], capture_output=True, text=True, timeout=60)
+    p = subprocess.run(["tesseract", path, "-", "--psm", "0", "-l", "osd"], capture_output=True, text=True, timeout=max(5.0, min(20.0, _left())))
     deg, conf = 0, 0.0
     for line in p.stdout.splitlines():
         if line.startswith("Rotate:"):
@@ -134,12 +134,9 @@ def ocr_image(img: Image.Image, tmp: str, idx: int):
 
 
 def ocr_image_tess(img: Image.Image, tmp: str, idx: int):
-    """One pass first (fast). Only when confidence is low: fix orientation, deskew and try a second layout mode."""
+    """Orientation (fast OSD) and deskew first, then one psm 6 pass. A second layout pass only when time is left and confidence is low."""
     img = prep(img)
     path = os.path.join(tmp, f"p{idx}.png"); img.save(path)
-    best = run_tess(path, 6)
-    if best[1] >= 85 or _left() < 30:
-        return best
     try:
         deg = orient(path)
     except Exception:
@@ -148,10 +145,9 @@ def ocr_image_tess(img: Image.Image, tmp: str, idx: int):
         img = img.rotate(-deg, expand=True, fillcolor=255)
     img = deskew(img)
     path2 = os.path.join(tmp, f"p{idx}b.png"); img.save(path2)
-    for psm in (6, 4):
-        if _left() < 28:
-            break
-        r = run_tess(path2, psm)
+    best = run_tess(path2, 6)
+    if best[1] < 85 and _left() >= 28:
+        r = run_tess(path2, 4)
         if r[1] > best[1]:
             best = r
     return best
