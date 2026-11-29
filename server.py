@@ -15,7 +15,9 @@ from PIL import Image, ImageOps
 TOKEN = os.environ.get("OCR_SERVICE_TOKEN", "")
 MAX_BYTES = int(os.environ.get("OCR_MAX_BYTES", str(15 * 1024 * 1024)))
 MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "8"))
-LANG = os.environ.get("OCR_LANG", "heb+eng")
+_TD = os.environ.get("TESSDATA_PREFIX", "/opt/tessdata")
+# heb_rivok (Apache-2.0, Rivok/tesseract-heb-rivok) reads Hebrew better than the stock model; the stock one is the fallback.
+LANG = os.environ.get("OCR_LANG") or ("heb_rivok+eng" if os.path.exists(os.path.join(_TD, "heb_rivok.traineddata")) else "heb+eng")
 TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "1600"))  # about 200 dpi on A4; lower is faster on small CPUs
 Image.MAX_IMAGE_PIXELS = 120_000_000
 _lock = __import__("threading").Semaphore(int(os.environ.get("OCR_CONCURRENCY", "1")))
