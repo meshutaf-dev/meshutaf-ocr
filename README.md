@@ -12,8 +12,8 @@ No vendor API, no cloud-specific feature. Anything that runs a Docker image can 
 
 ## Run it
 ```
-docker build -t meshutaf-ocr ocr-service
-docker run -p 8080:8080 -e OCR_SERVICE_TOKEN=change-me meshutaf-ocr
+docker build -t ocr-service .
+docker run -p 8080:8080 -e OCR_SERVICE_TOKEN=change-me ocr-service
 curl -H "Authorization: Bearer change-me" --data-binary @scan.png localhost:8080/ocr
 ```
 Without Docker: install `tesseract-ocr`, Hebrew data, `poppler-utils`, then `pip install -r requirements.txt && python server.py`.
