@@ -1,0 +1,160 @@
+"""OCR service. Plain HTTP, no vendor APIs. Tesseract (Apache 2.0) with Hebrew + English.
+
+POST /ocr   body = raw file bytes (image/* or application/pdf), header Authorization: Bearer $OCR_SERVICE_TOKEN
+            optional query: ?lang=heb+eng
+            -> {"text": str, "confidence": 0..100, "pages": n, "page_confidence": [..], "engine": "tesseract x.y"}
+GET  /health -> {"ok": true}
+"""
+import io, json, os, subprocess, sys, tempfile, hmac, glob
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+import numpy as np
+from PIL import Image, ImageOps
+
+TOKEN = os.environ.get("OCR_SERVICE_TOKEN", "")
+MAX_BYTES = int(os.environ.get("OCR_MAX_BYTES", str(15 * 1024 * 1024)))
+MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "8"))
+LANG = os.environ.get("OCR_LANG", "heb+eng")
+TARGET_LONG_SIDE = 3000  # roughly 300 dpi on A4
+Image.MAX_IMAGE_PIXELS = 120_000_000
+_lock = __import__("threading").Semaphore(int(os.environ.get("OCR_CONCURRENCY", "1")))
+
+
+def tess_version():
+    try:
+        return subprocess.run(["tesseract", "--version"], capture_output=True, text=True).stdout.splitlines()[0]
+    except Exception:
+        return "tesseract"
+
+
+def deskew(img: Image.Image) -> Image.Image:
+    """Projection-profile deskew for small angles (up to 8 degrees)."""
+    small = img.copy(); small.thumbnail((900, 900))
+    a = np.asarray(small.convert("L"), dtype=np.uint8)
+    bw = (a < a.mean() * 0.85).astype(np.uint8)
+    if bw.sum() < 200:
+        return img
+    best, best_s = 0.0, -1.0
+    bwi = Image.fromarray(bw * 255)
+    for ang in np.arange(-8, 8.1, 0.5):
+        r = np.asarray(bwi.rotate(float(ang), resample=Image.NEAREST, fillcolor=0)) > 0
+        s = float(np.var(r.sum(axis=1)))
+        if s > best_s:
+            best, best_s = float(ang), s
+    if abs(best) < 0.4:
+        return img
+    return img.rotate(best, resample=Image.BICUBIC, expand=True, fillcolor=255 if img.mode == "L" else (255, 255, 255))
+
+
+def orient(path: str) -> int:
+    """Tesseract OSD: returns degrees to rotate clockwise (0 if unsure)."""
+    p = subprocess.run(["tesseract", path, "-", "--psm", "0", "-l", "osd"], capture_output=True, text=True, timeout=60)
+    deg, conf = 0, 0.0
+    for line in p.stdout.splitlines():
+        if line.startswith("Rotate:"):
+            deg = int(line.split(":")[1])
+        if line.startswith("Orientation confidence:"):
+            conf = float(line.split(":")[1])
+    return deg if conf >= 2.0 else 0
+
+
+def prep(img: Image.Image) -> Image.Image:
+    img = ImageOps.exif_transpose(img).convert("L")
+    w, h = img.size
+    scale = TARGET_LONG_SIDE / max(w, h)
+    if scale < 0.6 or scale > 1.15:
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    img = ImageOps.autocontrast(img, cutoff=1)
+    return img
+
+
+def run_tess(path: str, psm: int):
+    """Returns (text in logical reading order, mean word confidence) for one image file."""
+    base = path + f".psm{psm}"
+    subprocess.run(["tesseract", path, base, "-l", LANG, "--psm", str(psm), "-c", "tessedit_create_tsv=1", "-c", "tessedit_create_txt=1"], capture_output=True, text=True, timeout=240)
+    tsv = open(base + ".tsv", encoding="utf-8").read() if os.path.exists(base + ".tsv") else ""
+    text = open(base + ".txt", encoding="utf-8").read() if os.path.exists(base + ".txt") else ""
+    confs = []
+    for row in tsv.splitlines()[1:]:
+        c = row.split("\t")
+        if len(c) >= 12 and c[11].strip() and float(c[10]) >= 0:
+            confs.append(float(c[10]))
+    return text.strip(), (sum(confs) / len(confs) if confs else 0.0)
+
+
+def ocr_image(img: Image.Image, tmp: str, idx: int):
+    """One pass first (fast). Only when confidence is low: fix orientation, deskew and try a second layout mode."""
+    img = prep(img)
+    path = os.path.join(tmp, f"p{idx}.png"); img.save(path)
+    best = run_tess(path, 6)
+    if best[1] >= 85:
+        return best
+    try:
+        deg = orient(path)
+    except Exception:
+        deg = 0
+    if deg:
+        img = img.rotate(-deg, expand=True, fillcolor=255)
+    img = deskew(img)
+    path2 = os.path.join(tmp, f"p{idx}b.png"); img.save(path2)
+    for psm in (6, 4):
+        r = run_tess(path2, psm)
+        if r[1] > best[1]:
+            best = r
+    return best
+
+
+def pdf_pages(data: bytes, tmp: str):
+    src = os.path.join(tmp, "in.pdf"); open(src, "wb").write(data)
+    subprocess.run(["pdftoppm", "-r", "250", "-l", str(MAX_PAGES), "-png", src, os.path.join(tmp, "pg")], check=True, timeout=120)
+    for f in sorted(glob.glob(os.path.join(tmp, "pg*.png"))):
+        yield Image.open(f)
+
+
+def do_ocr(data: bytes):
+    with tempfile.TemporaryDirectory() as tmp:
+        imgs = list(pdf_pages(data, tmp)) if data[:5] == b"%PDF-" else [Image.open(io.BytesIO(data))]
+        texts, confs = [], []
+        for i, im in enumerate(imgs[:MAX_PAGES]):
+            t, c = ocr_image(im, tmp, i)
+            texts.append(t); confs.append(round(c, 1))
+        total = sum(len(t) for t in texts)
+        conf = round(sum(c * max(1, len(t)) for c, t in zip(confs, texts)) / max(1, total), 1) if texts else 0.0
+        return {"text": "\n\f".join(texts), "confidence": conf, "pages": len(texts), "page_confidence": confs, "engine": tess_version()}
+
+
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code); self.send_header("content-type", "application/json; charset=utf-8"); self.send_header("content-length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        if urlparse(self.path).path == "/health":
+            return self._send(200, {"ok": True, "engine": tess_version()})
+        self._send(404, {"error": "not_found"})
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/ocr":
+            return self._send(404, {"error": "not_found"})
+        auth = self.headers.get("authorization", "")
+        if TOKEN and not hmac.compare_digest(auth, f"Bearer {TOKEN}"):
+            return self._send(401, {"error": "unauthorized"})
+        n = int(self.headers.get("content-length") or 0)
+        if n <= 0 or n > MAX_BYTES:
+            return self._send(413, {"error": "bad_size"})
+        data = self.rfile.read(n)
+        try:
+            with _lock:
+                self._send(200, do_ocr(data))
+        except Exception as e:  # corrupt or unreadable input
+            self._send(422, {"error": "unreadable", "detail": str(e)[:200]})
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    print(f"ocr-service on :{port} ({tess_version()})", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

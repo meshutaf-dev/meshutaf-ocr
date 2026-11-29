@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: ocr-service
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: OCR_SERVICE_TOKEN
+        generateValue: true
