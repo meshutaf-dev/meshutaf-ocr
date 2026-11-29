@@ -18,10 +18,10 @@ MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "8"))
 _TD = os.environ.get("TESSDATA_PREFIX", "/opt/tessdata")
 # heb_rivok (Apache-2.0, Rivok/tesseract-heb-rivok) reads Hebrew better than the stock model; the stock one is the fallback.
 LANG = os.environ.get("OCR_LANG") or ("heb_rivok+eng" if os.path.exists(os.path.join(_TD, "heb_rivok.traineddata")) else "heb+eng")
-TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "1600"))  # about 200 dpi on A4; lower is faster on small CPUs
+TARGET_LONG_SIDE = int(os.environ.get("OCR_LONG_SIDE", "1300"))  # about 200 dpi on A4; lower is faster on small CPUs
 Image.MAX_IMAGE_PIXELS = 120_000_000
 import time as _time
-BUDGET = float(os.environ.get("OCR_BUDGET_S", "70"))   # hard per-request budget once reading starts
+BUDGET = float(os.environ.get("OCR_BUDGET_S", "60"))   # hard per-request budget once reading starts
 QUEUE_WAIT = float(os.environ.get("OCR_QUEUE_WAIT_S", "25"))  # a request that waits longer is refused (503) instead of piling up
 _deadline = [0.0]
 def _left() -> float:
@@ -149,7 +149,7 @@ def ocr_image_tess(img: Image.Image, tmp: str, idx: int):
     img = deskew(img)
     path2 = os.path.join(tmp, f"p{idx}b.png"); img.save(path2)
     for psm in (6, 4):
-        if _left() < 15:
+        if _left() < 28:
             break
         r = run_tess(path2, psm)
         if r[1] > best[1]:
