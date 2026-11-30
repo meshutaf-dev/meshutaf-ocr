@@ -64,11 +64,49 @@ def orient(path: str) -> int:
             deg = int(line.split(":")[1])
         if line.startswith("Orientation confidence:"):
             conf = float(line.split(":")[1])
-    return deg if conf >= 2.0 else 0
+    return deg if conf >= 2.0 else None
+
+
+def trim_border(img: Image.Image) -> Image.Image:
+    """Crop scanner or screenshot borders: keep the bounding box of the content with a small margin."""
+    g = img.convert("L")
+    a = np.asarray(g, dtype=np.uint8)
+    bg = float(np.percentile(a, 90))
+    mask = a < bg * 0.8
+    if mask.sum() < 50:
+        return img
+    ys, xs = np.where(mask)
+    h, w = a.shape
+    # ignore thin stray lines at the very edge: require the box to be inside the image by at least 2 px or be the whole page
+    m = 12
+    box = (max(0, int(xs.min()) - m), max(0, int(ys.min()) - m), min(w, int(xs.max()) + m + 1), min(h, int(ys.max()) + m + 1))
+    if (box[2] - box[0]) < w * 0.3 or (box[3] - box[1]) < h * 0.3:
+        return img
+    return img.crop(box)
+
+
+def orient_by_reading(img: Image.Image, tmp: str) -> int:
+    """Fallback when OSD is unsure: read 4 rotations of a small copy and keep the one with the most Hebrew/digit tokens."""
+    import re as _re
+    small = img.copy(); small.thumbnail((800, 800))
+    best_deg, best_n = 0, -1
+    for deg in (0, 90, 180, 270):
+        if _left() < 12:
+            break
+        p = os.path.join(tmp, f"rot{deg}.png")
+        small.rotate(-deg, expand=True, fillcolor=255).save(p)
+        try:
+            out = subprocess.run(["tesseract", p, "-", "-l", LANG, "--psm", "6"], capture_output=True, text=True, timeout=max(4.0, min(15.0, _left()))).stdout
+        except subprocess.TimeoutExpired:
+            continue
+        n = len(_re.findall(r"[\u0590-\u05FF]{2,}|\d[\d,.]*\d", out))
+        if n > best_n:
+            best_deg, best_n = deg, n
+    return best_deg
 
 
 def prep(img: Image.Image) -> Image.Image:
-    img = ImageOps.exif_transpose(img).convert("L")
+    img = trim_border(ImageOps.exif_transpose(img).convert("L"))
     w, h = img.size
     scale = TARGET_LONG_SIDE / max(w, h)
     if scale < 0.6 or scale > 1.15:
@@ -140,7 +178,9 @@ def ocr_image_tess(img: Image.Image, tmp: str, idx: int):
     try:
         deg = orient(path)
     except Exception:
-        deg = 0
+        deg = None
+    if deg is None:
+        deg = orient_by_reading(img, tmp)
     if deg:
         img = img.rotate(-deg, expand=True, fillcolor=255)
     img = deskew(img)
